@@ -2,8 +2,8 @@ FROM alpine:3.24
 
 ARG MIST_OPTS=""
 ARG MIST_DEBUG=3
-ENV MIST_VERSION=3.11.1
-ENV MIST_SHA256=8a76b9cc06fcaf544a4d80763234a1b0001d34ea96e414c148e90fbb37d091d6
+ENV MIST_VERSION=3.13
+ENV MIST_SHA256=e8eaa5255f4c9e718d02026e684514d1e8694b5f2cf3ea1fb5bc9a13d067cbae
 
 ENV MBEDTLS_VERSION=3.6.6
 ENV MBEDTLS_SHA256=8fb65fae8dcae5840f793c0a334860a411f884cc537ea290ce1c52bb64ca007a
@@ -29,7 +29,7 @@ RUN set -eux; \
   tar -xzf /tmp/src.tar.gz -C /src; \
   rm -f /tmp/src.tar.gz; \
   \
-# Explicitly build mbedtls because official builds lack DTLS support
+# Explicitly build mbedtls because official builds lack DTLS-SRTP support required for WebRTC
   mkdir -p /deps/build/mbedtls; \
   curl -fsSL -o /tmp/mbedtls-${MBEDTLS_VERSION}.tar.bz2 "https://github.com/Mbed-TLS/mbedtls/releases/download/mbedtls-${MBEDTLS_VERSION}/mbedtls-${MBEDTLS_VERSION}.tar.bz2"; \
   echo "${MBEDTLS_SHA256} */tmp/mbedtls-${MBEDTLS_VERSION}.tar.bz2" | sha256sum -c -; \
@@ -62,8 +62,13 @@ RUN set -eux; \
       | awk 'system("[ -e /usr/local/lib/" $1 " ]") == 0 { next } { print "so:" $1 }' \
   )"; \
   apk add --no-cache --virtual .mist-rundeps $runDeps; \
-  apk del .build-deps
+  apk del --no-network .build-deps; \
+  rm -rf /src /deps /build; \
+  \
+  MistController --version
 
-EXPOSE 4242 8080 1935 5554 8889/udp 18203/udp
+# Default: WebUI/API 4242
+# Protocol-specific: HTTP 8080, RTMP 1935, RTSP 5554, SRT 8889/udp, WebRTC 18203/udp
+EXPOSE 4242
 
 ENTRYPOINT ["MistController"]

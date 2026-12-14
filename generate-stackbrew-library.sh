@@ -6,8 +6,11 @@ SOURCE_REPO="https://github.com/DDVTECH/mistserver.git"
 DOCKER_REPO="https://github.com/DDVTECH/mistserver-docker-builder.git"
 FILE="Dockerfile.mistserver"
 ARCHES="amd64 arm64v8"
-MIN_VERSION="3.9.2"
+MIN_VERSION="3.11"
 MAX_VERSIONS=10
+ALPINE_VERSION="3.24"
+MBEDTLS_VERSION="3.6.6"
+MBEDTLS_SHA256="8fb65fae8dcae5840f793c0a334860a411f884cc537ea290ce1c52bb64ca007a"
 
 # ----- collect numeric tags -----
 mapfile -t versions_all < <(
@@ -36,17 +39,44 @@ ver_ge() {
 	return 0
 }
 
+# ----- release tarball checksum (fails if the tarball is not published) -----
+mist_sha256() {
+	curl -fsSL "https://r.mistserver.org/dl/mistserver_sourceV$1.tar.gz" 2>/dev/null \
+	| sha256sum | awk '{print $1}'
+}
+
 # ----- filter valid versions -----
 versions=()
+declare -A checksums
+declare -A minorTaken
+skipped=0
 
 for v in "${versions_all[@]}"; do
 	if ver_ge "$v" "$MIN_VERSION" \
 	&& git -C "$TMP" cat-file -e "refs/tags/$v:$FILE" 2>/dev/null; then
+		minor="${v%.*}"
+		[[ "$v" == *.*.* ]] || minor="$v"
+		if [[ -n "${minorTaken[$minor]:-}" ]]; then
+			echo "NOTE: skipping $v, superseded by a newer $minor release" >&2
+			skipped=1
+			continue
+		fi
+		if ! sha="$(mist_sha256 "$v")"; then
+			echo "WARNING: skipping $v, no release tarball on r.mistserver.org" >&2
+			skipped=1
+			continue
+		fi
 		versions+=( "$v" )
+		checksums[$v]="$sha"
+		minorTaken[$minor]=1
 	fi
 	(( ${#versions[@]} >= MAX_VERSIONS )) && break
 done
 
+# ----- logging -----
+if (( skipped )); then
+	echo >&2
+fi
 if ((${#versions[@]} == 0)); then
 	echo "ERROR: no tags >= $MIN_VERSION with Dockerfile found" >&2
 	exit 1
@@ -63,38 +93,96 @@ for v in "${versions[@]}"; do
 done
 
 # ----- generate dockerfiles into version folders -----
-for v in "${versions[@]}"; do
-	mkdir -p "$v"
-	cat > "$v/$FILE" <<EOF
-FROM alpine AS mist_build
+render_dockerfile() {
+	sed \
+		-e "s|@ALPINE_VERSION@|$ALPINE_VERSION|g" \
+		-e "s|@MIST_VERSION@|$1|g" \
+		-e "s|@MIST_SHA256@|$2|g" \
+		-e "s|@MBEDTLS_VERSION@|$MBEDTLS_VERSION|g" \
+		-e "s|@MBEDTLS_SHA256@|$MBEDTLS_SHA256|g" \
+	<<'EOF'
+FROM alpine:@ALPINE_VERSION@
 
-# Pull in build requirements
-RUN apk add --no-cache git patch meson ninja gcc g++ linux-headers pigz curl cjson pkgconfig
+ARG MIST_OPTS=""
+ARG MIST_DEBUG=3
+ENV MIST_VERSION=@MIST_VERSION@
+ENV MIST_SHA256=@MIST_SHA256@
 
-# Fetch MistServer from version-pinned source
-RUN curl -fsSL -o /tmp/src.tar.gz "https://github.com/DDVTECH/mistserver/archive/refs/tags/${v}.tar.gz" && mkdir /src && tar -xzf /tmp/src.tar.gz --strip-components=1 -C /src && rm -f /tmp/src.tar.gz
+ENV MBEDTLS_VERSION=@MBEDTLS_VERSION@
+ENV MBEDTLS_SHA256=@MBEDTLS_SHA256@
 
-# Install mbedtls
-RUN mkdir -p /deps/build/mbedtls && curl -fsSL -o /tmp/mbedtls-3.6.5.tar.bz2 "https://github.com/Mbed-TLS/mbedtls/releases/download/mbedtls-3.6.5/mbedtls-3.6.5.tar.bz2" && tar -xjf /tmp/mbedtls-3.6.5.tar.bz2 -C /deps && rm -f /tmp/mbedtls-3.6.5.tar.bz2
-RUN cp /src/subprojects/packagefiles/mbedtls/meson.build /deps/mbedtls-3.6.5/ && cp /src/subprojects/packagefiles/mbedtls/include/mbedtls/mbedtls_config.h /deps/mbedtls-3.6.5/include/mbedtls/ && cd /deps/build/mbedtls/ && meson setup /deps/mbedtls-3.6.5 -Dstrip=true && meson install
+RUN set -eux; \
+  apk add --no-cache --virtual .build-deps \
+    git \
+    patch \
+    meson \
+    ninja \
+    gcc \
+    g++ \
+    linux-headers \
+    pigz \
+    curl \
+    cjson-dev \
+    pkgconfig \
+    pax-utils; \
+  \
+  curl -fsSL -o /tmp/src.tar.gz "https://r.mistserver.org/dl/mistserver_sourceV${MIST_VERSION}.tar.gz"; \
+  echo "${MIST_SHA256} */tmp/src.tar.gz" | sha256sum -c -; \
+  mkdir /src; \
+  tar -xzf /tmp/src.tar.gz -C /src; \
+  rm -f /tmp/src.tar.gz; \
+  \
+# Explicitly build mbedtls because official builds lack DTLS-SRTP support required for WebRTC
+  mkdir -p /deps/build/mbedtls; \
+  curl -fsSL -o /tmp/mbedtls-${MBEDTLS_VERSION}.tar.bz2 "https://github.com/Mbed-TLS/mbedtls/releases/download/mbedtls-${MBEDTLS_VERSION}/mbedtls-${MBEDTLS_VERSION}.tar.bz2"; \
+  echo "${MBEDTLS_SHA256} */tmp/mbedtls-${MBEDTLS_VERSION}.tar.bz2" | sha256sum -c -; \
+  tar -xjf /tmp/mbedtls-${MBEDTLS_VERSION}.tar.bz2 -C /deps; \
+  rm -f /tmp/mbedtls-${MBEDTLS_VERSION}.tar.bz2; \
+  \
+  cp /src/subprojects/packagefiles/mbedtls/meson.build /deps/mbedtls-${MBEDTLS_VERSION}/; \
+  cp /src/subprojects/packagefiles/mbedtls/include/mbedtls/mbedtls_config.h /deps/mbedtls-${MBEDTLS_VERSION}/include/mbedtls/; \
+  \
+  cd /deps/build/mbedtls; \
+  meson setup /deps/mbedtls-${MBEDTLS_VERSION} -Dstrip=true; \
+  meson install; \
+  \
+  mkdir /build; \
+  cd /build; \
+  meson setup /src \
+    -DDOCKERRUN=true \
+    -DNOUPDATE=true \
+    -DDEBUG=${MIST_DEBUG} \
+    -DVERSION=${MIST_VERSION} \
+    -DRELEASE="Docker_$(apk --print-arch)" \
+    -Dstrip=true \
+    ${MIST_OPTS:-}; \
+  ninja install; \
+  \
+  runDeps="$( \
+    scanelf --needed --nobanner --format '%n' --recursive /usr/local \
+      | tr ',' '\n' \
+      | sort -u \
+      | awk 'system("[ -e /usr/local/lib/" $1 " ]") == 0 { next } { print "so:" $1 }' \
+  )"; \
+  apk add --no-cache --virtual .mist-rundeps $runDeps; \
+  apk del --no-network .build-deps; \
+  rm -rf /src /deps /build; \
+  \
+  MistController --version
 
-# Build MistServer
-ARG MIST_OPTS
-ARG DEBUG=3
-ARG VERSION=${v}
-ARG TARGETPLATFORM
-ARG RELEASE=Docker_\${TARGETPLATFORM}
-RUN mkdir /build/ && cd /build && meson setup /src -DDOCKERRUN=true -DNOUPDATE=true -DDEBUG=\${DEBUG} -DVERSION=\${VERSION} -DRELEASE=\${RELEASE} -Dstrip=true \${MIST_OPTS} && ninja install
+# Default: WebUI/API 4242
+# Protocol-specific: HTTP 8080, RTMP 1935, RTSP 5554, SRT 8889/udp, WebRTC 18203/udp
+EXPOSE 4242
 
-# Expose MistServer
-FROM alpine
-RUN apk add --no-cache libstdc++ cjson
-COPY --from=mist_build /usr/local/ /usr/local/
-LABEL org.opencontainers.image.authors="Jaron Viëtor <jaron.vietor@ddvtech.com>"
-EXPOSE 4242 8080 1935 5554 8889/udp 18203/udp
 ENTRYPOINT ["MistController"]
-HEALTHCHECK CMD ["MistUtilHealth"]
 EOF
+}
+
+for v in "${versions[@]}"; do
+	IFS=. read -r major minor _ <<<"$v"
+	dir="$major.$minor"
+	mkdir -p "$dir"
+	render_dockerfile "$v" "${checksums[$v]}" > "$dir/$FILE"
 done
 
 # ----- get the latest commit -----
@@ -113,22 +201,34 @@ Maintainers: Jaron Viëtor <jaron.vietor@ddvtech.com> (@Thulinma),
 GitRepo: $DOCKER_REPO
 GitFetch: refs/heads/main
 GitCommit: $DOCKER_COMMIT
-Builder: buildkit
 HEADER
 
 # ----- image entries -----
+declare -A majorAliased
 for v in "${versions[@]}"; do
-	if [[ "$v" == "$latest" ]]; then
-		tags="latest, $v"
-	else
-		tags="$v"
+	IFS=. read -r major minor _ <<<"$v"
+
+	aliases=( "$v" )
+	if [[ "$v" != "$major.$minor" ]]; then
+		aliases+=( "$major.$minor" )
 	fi
+	if [[ -z "${majorAliased[$major]:-}" ]]; then
+		majorAliased[$major]=1
+		aliases+=( "$major" )
+	fi
+
+	tagList=( "${aliases[@]}" "${aliases[@]/%/-alpine$ALPINE_VERSION}" )
+	if [[ "$v" == "$latest" ]]; then
+		tagList+=( latest )
+	fi
+	tags="$(printf '%s, ' "${tagList[@]}")"
+	tags="${tags%, }"
 
 	cat <<-METADATA
 
 Tags: $tags
 Architectures: ${ARCHES// /, }
-Directory: $v
+Directory: $major.$minor
 File: $FILE
 
 METADATA
